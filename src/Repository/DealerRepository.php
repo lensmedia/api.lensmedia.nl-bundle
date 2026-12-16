@@ -180,6 +180,18 @@ class DealerRepository extends LensServiceEntityRepository
         }, $qb->getQuery()->getResult());
     }
 
+    /**
+     * @return string[]
+     */
+    public function supplierNames(): array
+    {
+        return array_column($this->createQueryBuilder('dealer')
+            ->select('DISTINCT supplier.name AS name')
+            ->join('dealer.supplier', 'supplier')
+            ->getQuery()
+            ->getArrayResult(), 'name');
+    }
+
     private function index(Company $dealer, Company $supplier): string
     {
         return sprintf('%s_%s', $dealer->id->toHex(), $supplier->id->toHex());
