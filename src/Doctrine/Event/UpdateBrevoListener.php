@@ -10,14 +10,16 @@ use Doctrine\ORM\Event\OnFlushEventArgs;
 use Doctrine\ORM\Events;
 use Doctrine\ORM\PersistentCollection;
 use Doctrine\Persistence\ObjectManager;
-use Exception;
+use GuzzleHttp\Exception\GuzzleException;
 use Lens\Bundle\LensApiBundle\Brevo\Brevo;
 use Lens\Bundle\LensApiBundle\Entity\Company\Company;
 use Lens\Bundle\LensApiBundle\Entity\Company\DrivingSchool\DrivingSchool;
+use Lens\Bundle\LensApiBundle\Entity\Company\Employee;
 use Lens\Bundle\LensApiBundle\Entity\ContactMethod;
 use Lens\Bundle\LensApiBundle\Entity\Personal\Personal;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\DependencyInjection\Attribute\Autowire;
+use Throwable;
 
 /**
  * Synchronize personal with Brevo when doctrine updates entities/collections.
@@ -26,8 +28,9 @@ use Symfony\Component\DependencyInjection\Attribute\Autowire;
  * Personal object is added, updated or deleted
  * Personal email contact method is added, updated or deleted
  * Email advertise option is added or removed
- * Company where personal works at start or stops becoming a dealer
- * Driving school where personal works at gains or loses a drivers licence
+ * Personal starts or stops working at a company
+ * Company where personal works at is updated, or starts or stops becoming a dealer
+ * Driving school where personal works at is updated, or gains or loses a drivers licence
  */
 #[AsDoctrineListener(event: Events::onFlush, connection: 'lens_api')]
 class UpdateBrevoListener
@@ -57,6 +60,7 @@ class UpdateBrevoListener
 
         $this->listRequiredBrevoSynchronizationChanges();
         $this->synchronizeHandledChangesWithBrevo();
+        $this->isHandled = [];
     }
 
     private function listRequiredBrevoSynchronizationChanges(): void
@@ -102,6 +106,12 @@ class UpdateBrevoListener
             if ($entity->isEmail() && $entity->personal) {
                 $this->markAsHandled($entity->personal, $operation);
             }
+        } elseif ($entity instanceof Company) {
+            $this->markEmployeesAsHandled($entity);
+        } elseif ($entity instanceof DrivingSchool) {
+            $this->markEmployeesAsHandled($entity->company);
+        } elseif ($entity instanceof Employee) {
+            $this->markAsHandled($entity->personal, self::UPDATE);
         }
     }
 
@@ -125,13 +135,16 @@ class UpdateBrevoListener
         if ($owner instanceof Personal) {
             $this->markAsHandled($owner, self::UPDATE);
         } elseif ($owner instanceof Company) {
-            foreach ($owner->employees as $employee) {
-                $this->markAsHandled($employee->personal, self::UPDATE);
-            }
+            $this->markEmployeesAsHandled($owner);
         } elseif ($owner instanceof DrivingSchool) {
-            foreach ($owner->company->employees as $employee) {
-                $this->markAsHandled($employee->personal, self::UPDATE);
-            }
+            $this->markEmployeesAsHandled($owner->company);
+        }
+    }
+
+    private function markEmployeesAsHandled(Company $company): void
+    {
+        foreach ($company->employees as $employee) {
+            $this->markAsHandled($employee->personal, self::UPDATE);
         }
     }
 
@@ -172,7 +185,7 @@ class UpdateBrevoListener
     {
         try {
             $this->brevo->createContact($personal);
-        } catch (ApiException $exception) {
+        } catch (ApiException|GuzzleException $exception) {
             $this->handleException($exception);
         }
     }
@@ -196,7 +209,7 @@ class UpdateBrevoListener
             } else {
                 $this->brevo->deleteContact($oldEmail ?? $personal);
             }
-        } catch (ApiException $exception) {
+        } catch (ApiException|GuzzleException $exception) {
             $this->handleException($exception);
         }
     }
@@ -205,12 +218,12 @@ class UpdateBrevoListener
     {
         try {
             $this->brevo->deleteContact($personal);
-        } catch (ApiException $exception) {
+        } catch (ApiException|GuzzleException $exception) {
             $this->handleException($exception);
         }
     }
 
-    private function handleException(Exception $exception): void
+    private function handleException(Throwable $exception): void
     {
         $this->logger->error(__CLASS__.' returned an error: '.$exception->getMessage(), [
             'exception' => $exception,

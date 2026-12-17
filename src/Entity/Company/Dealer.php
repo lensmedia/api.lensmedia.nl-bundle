@@ -61,6 +61,8 @@ class Dealer
         $entity->supplier = $purchasedFrom;
         $entity->timestamp = $timestamp ?? new DateTimeImmutable();
 
+        $company->dealers->add($entity);
+
         return $entity;
     }
 

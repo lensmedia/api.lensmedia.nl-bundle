@@ -101,13 +101,23 @@ return static function (ContainerConfigurator $container): void {
         ->set(Repository\ResultRepository::class)->autoWire()->autoConfigure()
         ->set(Repository\UserRepository::class)->autoWire()->autoConfigure()
 
+        ->set('lens_lens_api.repository.dealer', Repository\DealerRepository::class)
+        ->args([
+            service(ManagerRegistry::class),
+        ])
+
+        ->set('lens_lens_api.repository.drivers_licence', Repository\DriversLicenceRepository::class)
+        ->args([
+            service(ManagerRegistry::class),
+        ])
+
         // Brevo
         ->set(Brevo::class)
         ->args([
             param('lens_lens_api.brevo.api_key'),
             param('lens_lens_api.brevo.subscriber_list'),
-            service(Repository\DriversLicenceRepository::class),
-            service(Repository\DealerRepository::class),
+            service('lens_lens_api.repository.drivers_licence'),
+            service('lens_lens_api.repository.dealer'),
         ])
 
         ->set(UpdateBrevoListener::class)->autoWire()->autoConfigure()
