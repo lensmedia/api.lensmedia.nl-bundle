@@ -80,11 +80,14 @@ class Brevo
     }
 
     /**
+     * Does nothing for a personal that does not allow email advertising.
+     *
      * @throws ApiException on non-2xx response
      */
     public function createContact(Personal $personal): void
     {
-        if (!($email = $personal->emailContactMethod()?->value)) {
+        $email = $personal->emailContactMethod()?->value;
+        if (!$email || !$personal->canAdvertiseByEmail()) {
             return;
         }
 
@@ -92,25 +95,27 @@ class Brevo
 
         $createContact = new CreateContact()
             ->setEmail($email)
-            ->setAttributes((object)[
-                'FIRSTNAME' => $this->firstNameFromPersonal($personal),
-                'LASTNAME' => $this->lastNameFromPersonal($personal),
-                ...$this->companyAttributesFromPersonal($personal),
-            ])
+            ->setAttributes((object)$this->attributesFromPersonal($personal))
+            ->setListIds([$this->subscriberListId])
             // Allows invalid called contact creates to pass without a problem.
             ->setUpdateEnabled(true);
-
-        $listData = $this->brevoListContexts($personal);
-        $createContact->setListIds($listData['listIds']);
 
         $this->api()->createContact($createContact);
     }
 
     /**
+     * Deletes the contact of a personal that does not allow email advertising.
+     *
      * @throws ApiException on non-2xx response
      */
     public function updateContact(Personal $personal, ?string $oldEmail = null): void
     {
+        if (!$personal->canAdvertiseByEmail()) {
+            $this->deleteContact($oldEmail ?? $personal);
+
+            return;
+        }
+
         $email = $personal->emailContactMethod()?->value;
         if (!$email) {
             return;
@@ -129,7 +134,7 @@ class Brevo
     }
 
     /**
-     * @throws ApiException on non-2xx response
+     * @throws ApiException on non-2xx response other than 404
      */
     public function deleteContact(Personal|string $email): void
     {
@@ -141,15 +146,21 @@ class Brevo
             return;
         }
 
-        $this->api()->deleteContact($email);
+        try {
+            $this->api()->deleteContact($email);
+        } catch (ApiException $exception) {
+            if (404 !== $exception->getCode()) {
+                throw $exception;
+            }
+        }
     }
 
     /**
      * Overwrites the contact of each personal with one PUT, Brevo's batch endpoint ignores multiple-choice
      * attributes.
      *
-     * A personal without a Brevo contact gets one when it allows email advertising, the same rule
-     * UpdateBrevoListener keeps by deleting the contact when that permission is withdrawn.
+     * A personal that allows email advertising gets a contact when it has none, any other personal has its
+     * contact deleted.
      *
      * @param iterable<Personal> $personals
      *
@@ -168,15 +179,17 @@ class Brevo
                 continue;
             }
 
+            if (!$personal->canAdvertiseByEmail()) {
+                $this->deleteContact($email);
+
+                continue;
+            }
+
             try {
                 $this->api()->updateContact($this->updateContactFromPersonal($personal, $email), $email);
             } catch (ApiException $exception) {
                 if (404 !== $exception->getCode()) {
                     throw $exception;
-                }
-
-                if (!$personal->canAdvertiseByEmail()) {
-                    continue;
                 }
 
                 $this->createContact($personal);
@@ -320,33 +333,25 @@ class Brevo
 
     private function updateContactFromPersonal(Personal $personal, string $email): UpdateContact
     {
-        $listData = $this->brevoListContexts($personal);
-
         return new UpdateContact()
             ->setAttributes((object)[
                 'EMAIL' => $email,
-                'FIRSTNAME' => $this->firstNameFromPersonal($personal),
-                'LASTNAME' => $this->lastNameFromPersonal($personal),
-                ...$this->companyAttributesFromPersonal($personal),
+                ...$this->attributesFromPersonal($personal),
             ])
-            ->setListIds($listData['listIds'])
-            ->setUnlinkListIds($listData['unlinkListIds']);
+            ->setListIds([$this->subscriberListId]);
     }
 
-    private function brevoListContexts(Personal $personal): array
+    /**
+     * @return array<string, string|string[]|null>
+     */
+    private function attributesFromPersonal(Personal $personal): array
     {
-        $listContext = [
-            'listIds' => [],
-            'unlinkListIds' => [],
+        return [
+            'FIRSTNAME' => $this->firstNameFromPersonal($personal),
+            'LASTNAME' => $this->lastNameFromPersonal($personal),
+            self::DRIVERS_LICENCES_ATTRIBUTE => $this->driversLicencesFromPersonal($personal),
+            self::DEALERS_ATTRIBUTE => $this->dealersFromPersonal($personal),
         ];
-
-        $index = $personal->canAdvertiseByEmail()
-            ? 'listIds'
-            : 'unlinkListIds';
-
-        $listContext[$index][] = $this->subscriberListId;
-
-        return $listContext;
     }
 
     /**
@@ -423,17 +428,6 @@ class Brevo
         sort($labels);
 
         return $labels;
-    }
-
-    /**
-     * @return array<string, string[]>
-     */
-    private function companyAttributesFromPersonal(Personal $personal): array
-    {
-        return [
-            self::DRIVERS_LICENCES_ATTRIBUTE => $this->driversLicencesFromPersonal($personal),
-            self::DEALERS_ATTRIBUTE => $this->dealersFromPersonal($personal),
-        ];
     }
 
     private function firstNameFromPersonal(Personal $personal): ?string

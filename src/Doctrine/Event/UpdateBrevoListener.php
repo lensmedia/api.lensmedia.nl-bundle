@@ -204,11 +204,7 @@ class UpdateBrevoListener
         }
 
         try {
-            if ($personal->emailAdvertisement()) {
-                $this->brevo->updateContact($personal, $oldEmail);
-            } else {
-                $this->brevo->deleteContact($oldEmail ?? $personal);
-            }
+            $this->brevo->updateContact($personal, $oldEmail);
         } catch (ApiException|GuzzleException $exception) {
             $this->handleException($exception);
         }
