@@ -17,6 +17,7 @@ use GuzzleHttp\Exception\GuzzleException;
 use JsonException;
 use Lens\Bundle\LensApiBundle\Entity\Company\DrivingSchool\DriversLicence;
 use Lens\Bundle\LensApiBundle\Entity\Personal\Personal;
+use Lens\Bundle\LensApiBundle\Repository\DealerRepository;
 use Lens\Bundle\LensApiBundle\Repository\DriversLicenceRepository;
 use SensitiveParameter;
 
@@ -25,22 +26,31 @@ use const JSON_THROW_ON_ERROR;
 class Brevo
 {
     public const string DRIVERS_LICENCES_ATTRIBUTE = 'RIJBEWIJZEN';
+    public const string DEALERS_ATTRIBUTE = 'DEALER';
 
     private const string NORMAL_ATTRIBUTE_CATEGORY = 'normal';
 
+    private const int TIMEOUT_SECONDS = 30;
+
     private int $subscriberListId;
 
-    /** @var string[]|null */
-    private ?array $driversLicenceOptions = null;
+    /** @var array<string, string[]>|null */
+    private ?array $multipleChoiceOptions = null;
 
     /** @var string[]|null */
     private ?array $driversLicenceLabels = null;
+
+    /** @var string[]|null */
+    private ?array $dealerLabels = null;
+
+    private ?Client $client = null;
 
     public function __construct(
         #[SensitiveParameter]
         private readonly string $apikey,
         string|int $subscriberListId,
         private readonly DriversLicenceRepository $driversLicenceRepository,
+        private readonly DealerRepository $dealerRepository,
     ) {
         $this->subscriberListId = (int)$subscriberListId;
     }
@@ -74,14 +84,14 @@ class Brevo
             return;
         }
 
-        $this->ensureDriversLicencesAttribute();
+        $this->ensureCompanyAttributes();
 
         $createContact = new CreateContact()
             ->setEmail($email)
             ->setAttributes((object)[
                 'FIRSTNAME' => $this->firstNameFromPersonal($personal),
                 'LASTNAME' => $this->lastNameFromPersonal($personal),
-                self::DRIVERS_LICENCES_ATTRIBUTE => $this->driversLicencesFromPersonal($personal),
+                ...$this->companyAttributesFromPersonal($personal),
             ])
             // Allows invalid called contact creates to pass without a problem.
             ->setUpdateEnabled(true);
@@ -109,14 +119,14 @@ class Brevo
             return;
         }
 
-        $this->ensureDriversLicencesAttribute();
+        $this->ensureCompanyAttributes();
 
         $updateContact = new UpdateContact()
             ->setAttributes((object)[
                 'EMAIL' => $email,
                 'FIRSTNAME' => $this->firstNameFromPersonal($personal),
                 'LASTNAME' => $this->lastNameFromPersonal($personal),
-                self::DRIVERS_LICENCES_ATTRIBUTE => $this->driversLicencesFromPersonal($personal),
+                ...$this->companyAttributesFromPersonal($personal),
             ]);
 
         $listData = $this->brevoListContexts($personal);
@@ -143,8 +153,8 @@ class Brevo
     }
 
     /**
-     * Sends the drivers licences of each personal with one PUT, Brevo's batch endpoint ignores
-     * multiple-choice attributes.
+     * Sends the drivers licences and dealers of each personal with one PUT, Brevo's batch endpoint
+     * ignores multiple-choice attributes.
      *
      * A personal without a Brevo contact gets one when it allows email advertising, the same rule
      * UpdateBrevoListener keeps by deleting the contact when that permission is withdrawn.
@@ -154,10 +164,11 @@ class Brevo
      * @return int number of contacts updated or created
      *
      * @throws ApiException on non-2xx response other than 404
+     * @throws GuzzleException when Brevo does not answer within the timeout
      */
-    public function syncDriversLicences(iterable $personals): int
+    public function syncCompanyAttributes(iterable $personals): int
     {
-        $this->ensureDriversLicencesAttribute();
+        $this->ensureCompanyAttributes();
 
         $synced = 0;
         foreach ($personals as $personal) {
@@ -167,9 +178,7 @@ class Brevo
 
             try {
                 $this->api()->updateContact(
-                    new UpdateContact()->setAttributes((object)[
-                        self::DRIVERS_LICENCES_ATTRIBUTE => $this->driversLicencesFromPersonal($personal),
-                    ]),
+                    new UpdateContact()->setAttributes((object)$this->companyAttributesFromPersonal($personal)),
                     $email,
                 );
             } catch (ApiException $exception) {
@@ -193,27 +202,37 @@ class Brevo
     /**
      * @throws ApiException on non-2xx response
      */
-    public function ensureDriversLicencesAttribute(): void
+    public function ensureCompanyAttributes(): void
     {
-        $labels = $this->driversLicenceLabels();
+        $this->ensureMultipleChoiceAttribute(self::DRIVERS_LICENCES_ATTRIBUTE, $this->driversLicenceLabels());
+        $this->ensureMultipleChoiceAttribute(self::DEALERS_ATTRIBUTE, $this->dealerLabels());
+    }
 
-        $this->driversLicenceOptions ??= $this->existingDriversLicenceOptions();
+    /**
+     * @param string[] $options
+     *
+     * @throws ApiException on non-2xx response
+     */
+    private function ensureMultipleChoiceAttribute(string $name, array $options): void
+    {
+        $this->multipleChoiceOptions ??= $this->existingMultipleChoiceOptions();
 
-        if (null === $this->driversLicenceOptions) {
+        $existingOptions = $this->multipleChoiceOptions[$name] ?? null;
+        if (null === $existingOptions) {
             $this->api()->createAttribute(
                 new CreateAttribute()
                     ->setType(CreateAttribute::TYPE_MULTIPLE_CHOICE)
-                    ->setMultiCategoryOptions($labels),
+                    ->setMultiCategoryOptions($options),
                 self::NORMAL_ATTRIBUTE_CATEGORY,
-                self::DRIVERS_LICENCES_ATTRIBUTE,
+                $name,
             );
 
-            $this->driversLicenceOptions = $labels;
+            $this->multipleChoiceOptions[$name] = $options;
 
             return;
         }
 
-        $missingOptions = array_values(array_diff($labels, $this->driversLicenceOptions));
+        $missingOptions = array_values(array_diff($options, $existingOptions));
         if (!$missingOptions) {
             return;
         }
@@ -221,26 +240,27 @@ class Brevo
         $this->api()->updateAttribute(
             new UpdateAttribute()->setMultiCategoryOptions($missingOptions),
             self::NORMAL_ATTRIBUTE_CATEGORY,
-            self::DRIVERS_LICENCES_ATTRIBUTE,
+            $name,
         );
 
-        $this->driversLicenceOptions = [...$this->driversLicenceOptions, ...$missingOptions];
+        $this->multipleChoiceOptions[$name] = [...$existingOptions, ...$missingOptions];
     }
 
     /**
-     * @return string[]|null null when the attribute does not exist
+     * @return array<string, string[]> options per attribute name
      *
      * @throws ApiException on non-2xx response
      */
-    private function existingDriversLicenceOptions(): ?array
+    private function existingMultipleChoiceOptions(): array
     {
+        $options = [];
         foreach ($this->request('/contacts/attributes')['attributes'] ?? [] as $attribute) {
-            if (self::DRIVERS_LICENCES_ATTRIBUTE === $attribute['name'] && self::NORMAL_ATTRIBUTE_CATEGORY === $attribute['category']) {
-                return $attribute['multiCategoryOptions'] ?? [];
+            if (self::NORMAL_ATTRIBUTE_CATEGORY === $attribute['category']) {
+                $options[$attribute['name']] = $attribute['multiCategoryOptions'] ?? [];
             }
         }
 
-        return null;
+        return $options;
     }
 
     /**
@@ -249,7 +269,7 @@ class Brevo
     private function request(string $path, array $query = []): array
     {
         try {
-            $response = new client()->request('GET', $this->api()->getConfig()->getHost().$path, [
+            $response = $this->client()->request('GET', $this->api()->getConfig()->getHost().$path, [
                 'headers' => [
                     'api-key' => $this->apikey,
                     'accept' => 'application/json',
@@ -269,10 +289,15 @@ class Brevo
         if (empty($api)) {
             $config = Configuration::getDefaultConfiguration()->setApiKey('api-key', $this->apikey);
 
-            $api = new ContactsApi(new Client(), $config);
+            $api = new ContactsApi($this->client(), $config);
         }
 
         return $api;
+    }
+
+    private function client(): Client
+    {
+        return $this->client ??= new Client(['timeout' => self::TIMEOUT_SECONDS]);
     }
 
     private function brevoListContexts(Personal $personal): array
@@ -305,6 +330,22 @@ class Brevo
     /**
      * @return string[]
      */
+    private function dealerLabels(): array
+    {
+        return $this->dealerLabels ??= array_values(array_unique(array_filter(array_map(
+            self::dealerLabel(...),
+            $this->dealerRepository->supplierNames(),
+        ))));
+    }
+
+    private static function dealerLabel(string $supplierName): ?string
+    {
+        return mb_strtoupper(trim($supplierName)) ?: null;
+    }
+
+    /**
+     * @return string[]
+     */
     private function driversLicencesFromPersonal(Personal $personal): array
     {
         $labels = [];
@@ -323,6 +364,43 @@ class Brevo
         sort($labels);
 
         return $labels;
+    }
+
+    /**
+     * @return string[]
+     */
+    private function dealersFromPersonal(Personal $personal): array
+    {
+        $labels = [];
+        foreach ($personal->companies as $employee) {
+            $company = $employee->company;
+            if ($company->isDisabled()) {
+                continue;
+            }
+
+            foreach ($company->dealers as $dealer) {
+                $label = self::dealerLabel($dealer->supplier->name);
+                if (null !== $label) {
+                    $labels[] = $label;
+                }
+            }
+        }
+
+        $labels = array_values(array_unique($labels));
+        sort($labels);
+
+        return $labels;
+    }
+
+    /**
+     * @return array<string, string[]>
+     */
+    private function companyAttributesFromPersonal(Personal $personal): array
+    {
+        return [
+            self::DRIVERS_LICENCES_ATTRIBUTE => $this->driversLicencesFromPersonal($personal),
+            self::DEALERS_ATTRIBUTE => $this->dealersFromPersonal($personal),
+        ];
     }
 
     private function firstNameFromPersonal(Personal $personal): ?string

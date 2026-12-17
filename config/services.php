@@ -107,6 +107,7 @@ return static function (ContainerConfigurator $container): void {
             param('lens_lens_api.brevo.api_key'),
             param('lens_lens_api.brevo.subscriber_list'),
             service(Repository\DriversLicenceRepository::class),
+            service(Repository\DealerRepository::class),
         ])
 
         ->set(UpdateBrevoListener::class)->autoWire()->autoConfigure()
