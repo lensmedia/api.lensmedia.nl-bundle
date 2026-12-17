@@ -21,6 +21,8 @@ use Lens\Bundle\LensApiBundle\Repository\DealerRepository;
 use Lens\Bundle\LensApiBundle\Repository\DriversLicenceRepository;
 use SensitiveParameter;
 
+use function count;
+
 use const JSON_THROW_ON_ERROR;
 
 class Brevo
@@ -31,6 +33,8 @@ class Brevo
     private const string NORMAL_ATTRIBUTE_CATEGORY = 'normal';
 
     private const int TIMEOUT_SECONDS = 30;
+
+    private const int CONTACTS_PER_PAGE = 1000;
 
     private int $subscriberListId;
 
@@ -121,19 +125,7 @@ class Brevo
 
         $this->ensureCompanyAttributes();
 
-        $updateContact = new UpdateContact()
-            ->setAttributes((object)[
-                'EMAIL' => $email,
-                'FIRSTNAME' => $this->firstNameFromPersonal($personal),
-                'LASTNAME' => $this->lastNameFromPersonal($personal),
-                ...$this->companyAttributesFromPersonal($personal),
-            ]);
-
-        $listData = $this->brevoListContexts($personal);
-        $updateContact->setListIds($listData['listIds']);
-        $updateContact->setUnlinkListIds($listData['unlinkListIds']);
-
-        $this->api()->updateContact($updateContact, $identifier);
+        $this->api()->updateContact($this->updateContactFromPersonal($personal, $email), $identifier);
     }
 
     /**
@@ -153,8 +145,8 @@ class Brevo
     }
 
     /**
-     * Sends the drivers licences and dealers of each personal with one PUT, Brevo's batch endpoint
-     * ignores multiple-choice attributes.
+     * Overwrites the contact of each personal with one PUT, Brevo's batch endpoint ignores multiple-choice
+     * attributes.
      *
      * A personal without a Brevo contact gets one when it allows email advertising, the same rule
      * UpdateBrevoListener keeps by deleting the contact when that permission is withdrawn.
@@ -166,7 +158,7 @@ class Brevo
      * @throws ApiException on non-2xx response other than 404
      * @throws GuzzleException when Brevo does not answer within the timeout
      */
-    public function syncCompanyAttributes(iterable $personals): int
+    public function syncContacts(iterable $personals): int
     {
         $this->ensureCompanyAttributes();
 
@@ -177,10 +169,7 @@ class Brevo
             }
 
             try {
-                $this->api()->updateContact(
-                    new UpdateContact()->setAttributes((object)$this->companyAttributesFromPersonal($personal)),
-                    $email,
-                );
+                $this->api()->updateContact($this->updateContactFromPersonal($personal, $email), $email);
             } catch (ApiException $exception) {
                 if (404 !== $exception->getCode()) {
                     throw $exception;
@@ -197,6 +186,35 @@ class Brevo
         }
 
         return $synced;
+    }
+
+    /**
+     * @return string[] addresses that do not receive email campaigns
+     *
+     * @throws ApiException on non-2xx response
+     */
+    public function blocklistedEmails(): array
+    {
+        $emails = [];
+        $offset = 0;
+
+        do {
+            $contacts = $this->request('/contacts', [
+                'limit' => self::CONTACTS_PER_PAGE,
+                'offset' => $offset,
+                'sort' => 'asc',
+            ])['contacts'] ?? [];
+
+            foreach ($contacts as $contact) {
+                if (($contact['emailBlacklisted'] ?? false) && !empty($contact['email'])) {
+                    $emails[] = $contact['email'];
+                }
+            }
+
+            $offset += self::CONTACTS_PER_PAGE;
+        } while (self::CONTACTS_PER_PAGE === count($contacts));
+
+        return $emails;
     }
 
     /**
@@ -298,6 +316,21 @@ class Brevo
     private function client(): Client
     {
         return $this->client ??= new Client(['timeout' => self::TIMEOUT_SECONDS]);
+    }
+
+    private function updateContactFromPersonal(Personal $personal, string $email): UpdateContact
+    {
+        $listData = $this->brevoListContexts($personal);
+
+        return new UpdateContact()
+            ->setAttributes((object)[
+                'EMAIL' => $email,
+                'FIRSTNAME' => $this->firstNameFromPersonal($personal),
+                'LASTNAME' => $this->lastNameFromPersonal($personal),
+                ...$this->companyAttributesFromPersonal($personal),
+            ])
+            ->setListIds($listData['listIds'])
+            ->setUnlinkListIds($listData['unlinkListIds']);
     }
 
     private function brevoListContexts(Personal $personal): array
